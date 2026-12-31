@@ -49,6 +49,8 @@ def test_schema_round_trip_dict() -> None:
                 group="IO",
             ),
             Param(dest="target", flags=[], kind="text", required=True),
+            Param(dest="json", flags=["--json"], kind="flag"),
+            Param(dest="yaml", flags=["--yaml"], kind="flag"),
         ],
         subcommands=[
             Command(
@@ -56,6 +58,8 @@ def test_schema_round_trip_dict() -> None:
                 params=[
                     Param(dest="role", flags=["--role"], kind="choice", choices=["admin", "user"], default="user"),
                     Param(dest="tag", flags=["--tag"], kind="list", repeat=True),
+                    Param(dest="a", flags=["--a"], kind="flag"),
+                    Param(dest="b", flags=["--b"], kind="flag"),
                 ],
                 exclusive=[["a", "b"]],
             )
@@ -138,3 +142,47 @@ def test_capture_helper_runs_in_isolated_python(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert out_file.is_file()
+
+
+def test_command_from_dict_strict_validation() -> None:
+    with pytest.raises(ValueError, match="Invalid flag"):
+        param_from_dict({"dest": "x", "flags": ["no_dash"], "kind": "text"})
+    with pytest.raises(ValueError, match="Invalid flag"):
+        param_from_dict({"dest": "x", "flags": ["--bad flag"], "kind": "text"})
+    with pytest.raises(ValueError, match="Duplicate param dest"):
+        command_from_dict(
+            {
+                "name": "dup",
+                "params": [
+                    {"dest": "x", "flags": ["--x"], "kind": "text"},
+                    {"dest": "x", "flags": ["--y"], "kind": "text"},
+                ],
+            }
+        )
+    with pytest.raises(ValueError, match="Duplicate subcommand"):
+        command_from_dict(
+            {
+                "name": "dupsub",
+                "subcommands": [
+                    {"name": "run", "params": []},
+                    {"name": "run", "params": []},
+                ],
+            }
+        )
+    with pytest.raises(ValueError, match="Unknown param dest 'ghost'"):
+        command_from_dict(
+            {
+                "name": "badmx",
+                "params": [{"dest": "a", "flags": ["--a"], "kind": "flag"}],
+                "exclusive": [["a", "ghost"]],
+            }
+        )
+    with pytest.raises(ValueError, match="Unknown param dest 'ghost'"):
+        command_from_dict(
+            {
+                "name": "badrmx",
+                "params": [{"dest": "a", "flags": ["--a"], "kind": "flag"}],
+                "required_exclusive": [["a", "ghost"]],
+            }
+        )
+

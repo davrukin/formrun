@@ -7,14 +7,24 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePath
 from typing import Any, TextIO
 
-from formrun.argv import SECRET_MASK, ArgvError, _is_sequence_value, _matches_default, _normalize_tristate, build_argv, validate_values
+from formrun.argv import (
+    SECRET_MASK,
+    ArgvError,
+    build_argv,
+    is_sequence_value,
+    matches_default,
+    normalize_tristate,
+    validate_values,
+)
 from formrun.schema import Command
 
 MAIN_SHIM_PATH = Path(__file__).resolve().parent / "main_shim.py"
@@ -93,6 +103,34 @@ def can_execute(script_path: str | Path, *, python: str | Path | None = None) ->
     if python is not None or has_pep723_metadata(script) or is_python_script(script):
         return True
     return os.access(script, os.X_OK)
+
+
+def run_with_timeout(
+    cmd: Sequence[str],
+    *,
+    timeout: float,
+    cwd: str | Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``cmd`` with ``stdin=DEVNULL`` in its own session and kill its process group on timeout."""
+    proc = subprocess.Popen(
+        list(cmd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(cwd) if cwd is not None else None,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(list(cmd), proc.returncode, stdout, stderr)
 
 
 def build_script_command(
@@ -179,7 +217,7 @@ def build_main_payload(
             continue
 
         if param.kind == "tristate":
-            norm, _err = _normalize_tristate(param, val)
+            norm, _err = normalize_tristate(param, val)
             if norm is None:
                 continue
             if not param.required and isinstance(param.default, bool) and norm is param.default:
@@ -189,12 +227,12 @@ def build_main_payload(
 
         if param.kind == "path":
             if param.is_multi:
-                if val is None or not _is_sequence_value(val):
+                if val is None or not is_sequence_value(val):
                     continue
                 items = [str(item) for item in val]
                 if not items:
                     continue
-                if not param.required and _matches_default(param, items):
+                if not param.required and matches_default(param, items):
                     continue
                 kwargs[param.dest] = items
                 types[param.dest] = "list[path]"
@@ -202,7 +240,7 @@ def build_main_payload(
                 if val is None or (val == "" and param.default is None):
                     continue
                 str_val = str(val)
-                if not param.required and _matches_default(param, str_val):
+                if not param.required and matches_default(param, str_val):
                     continue
                 kwargs[param.dest] = str_val
                 types[param.dest] = "path"
@@ -211,18 +249,18 @@ def build_main_payload(
         if param.kind == "secret":
             if val is None or (val == "" and param.default is None):
                 continue
-            if not param.required and _matches_default(param, val):
+            if not param.required and matches_default(param, val):
                 continue
             kwargs[param.dest] = SECRET_MASK if mask_secrets else str(val)
             continue
 
         if param.is_multi:
-            if val is None or not _is_sequence_value(val):
+            if val is None or not is_sequence_value(val):
                 continue
             items = [str(item) if isinstance(item, PurePath) else item for item in val]
             if not items:
                 continue
-            if not param.required and _matches_default(param, items):
+            if not param.required and matches_default(param, items):
                 continue
             kwargs[param.dest] = items
             continue
@@ -230,7 +268,7 @@ def build_main_payload(
         if val is None or (val == "" and param.default is None):
             continue
         norm_val = str(val) if isinstance(val, PurePath) else val
-        if not param.required and _matches_default(param, norm_val):
+        if not param.required and matches_default(param, norm_val):
             continue
         kwargs[param.dest] = norm_val
 
@@ -239,11 +277,21 @@ def build_main_payload(
 
 def build_main_shim_command(
     script_path: str | Path,
-    payload: Mapping[str, Any],
+    payload: Mapping[str, Any] | None = None,
     *,
+    payload_file: str | Path | None = None,
     python: str | Path | None = None,
 ) -> list[str]:
     """Build the full argv list to run ``main_shim.py`` in the target environment."""
+    if payload_file is not None:
+        return _build_helper_command(
+            script_path,
+            MAIN_SHIM_PATH,
+            ["--payload-file", str(payload_file)],
+            python=python,
+        )
+    if payload is None:
+        raise ValueError("Either payload or payload_file must be provided")
     return _build_helper_command(
         script_path,
         MAIN_SHIM_PATH,
@@ -276,6 +324,15 @@ def format_command_preview(
     return shlex.join(display_cmd)
 
 
+def _write_private_payload(directory: Path, payload: Mapping[str, Any]) -> Path:
+    os.chmod(directory, 0o700)
+    payload_path = directory / "payload.json"
+    fd = os.open(payload_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload))
+    return payload_path
+
+
 def run_command(
     script_path: str | Path,
     command: Command,
@@ -287,23 +344,41 @@ def run_command(
     stream: TextIO | None = None,
 ) -> int:
     """Print the masked command and execute the target script in the real terminal."""
+    out = stream if stream is not None else sys.stdout
+
     if command.invocation == "main":
         real_payload = build_main_payload(command, values, mask_secrets=False)
         masked_payload = build_main_payload(command, values, mask_secrets=True)
-        real_cmd = build_main_shim_command(script_path, real_payload, python=python)
         display_cmd = build_main_shim_command(script_path, masked_payload, python=python)
-    else:
-        real_argv = build_argv(command, values, subcommands=subcommands)
-        masked_argv = build_argv(
-            command,
-            values,
-            subcommands=subcommands,
-            mask_secrets=True,
-        )
-        real_cmd = build_script_command(script_path, real_argv, python=python)
-        display_cmd = build_script_command(script_path, masked_argv, python=python)
+        out.write(f"{shlex.join(display_cmd)}\n")
+        out.flush()
+        if dry_run:
+            return 0
+        with tempfile.TemporaryDirectory(prefix="formrun-payload-") as tmpdir:
+            payload_path = _write_private_payload(Path(tmpdir), real_payload)
+            real_cmd = build_main_shim_command(
+                script_path,
+                payload_file=payload_path,
+                python=python,
+            )
+            try:
+                proc = subprocess.run(real_cmd, check=False)
+            except KeyboardInterrupt:
+                return 130
+            except OSError as exc:
+                raise RuntimeError(f"Failed to execute {real_cmd[0]}: {exc}") from exc
+            return proc.returncode
 
-    out = stream if stream is not None else sys.stdout
+    real_argv = build_argv(command, values, subcommands=subcommands)
+    masked_argv = build_argv(
+        command,
+        values,
+        subcommands=subcommands,
+        mask_secrets=True,
+    )
+    real_cmd = build_script_command(script_path, real_argv, python=python)
+    display_cmd = build_script_command(script_path, masked_argv, python=python)
+
     out.write(f"{shlex.join(display_cmd)}\n")
     out.flush()
 
@@ -314,4 +389,6 @@ def run_command(
         proc = subprocess.run(real_cmd, check=False)
     except KeyboardInterrupt:
         return 130
+    except OSError as exc:
+        raise RuntimeError(f"Failed to execute {real_cmd[0]}: {exc}") from exc
     return proc.returncode

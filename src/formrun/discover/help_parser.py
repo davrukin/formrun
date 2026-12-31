@@ -8,18 +8,20 @@ from pathlib import Path
 from typing import Any
 
 from formrun.discover.argparse_capture import DiscoveryError
-from formrun.run import build_script_command, can_execute
+from formrun.run import build_script_command, can_execute, run_with_timeout
 from formrun.schema import Command, Param, ParamKind
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-SECTION_HEADER_RE = re.compile(r"^([A-Za-z][A-Za-z0-9 _/-]{1,40}):\s*$")
+SECTION_HEADER_RE = re.compile(r"^([A-Za-z][A-Za-z0-9 _/().,-]{1,60}):\s*$")
 INLINE_USAGE_RE = re.compile(r"^[Uu][Ss][Aa][Gg][Ee]:\s*(.*)$")
-OPT_LINE_RE = re.compile(r"^( {1,8}|\t)(-.+)$")
+OPT_LINE_INDENTED_RE = re.compile(r"^( {1,8}|\t)(-.+)$")
+OPT_LINE_COL0_RE = re.compile(r"^()(--?[A-Za-z0-9][A-Za-z0-9_-]*(?:[ =:\t].*|$))$")
 POS_LINE_RE = re.compile(r"^( {1,8}|\t)(<?[A-Za-z_][A-Za-z0-9_.-]*>?(?:\s*\.\.\.)?)(.*)$")
-NEG_OPT_RE = re.compile(r"^--\[no-\]([A-Za-z0-9][A-Za-z0-9_-]*)$")
+CMD_LINE_RE = re.compile(r"^( {1,8}|\t)([a-z][a-z0-9_-]{1,30})(?: {2,}|\t)(.+)$")
 FLAG_TOKEN_RE = re.compile(r"^(--?[A-Za-z0-9][A-Za-z0-9_-]*)")
 
 _POSITIONAL_HEADERS = frozenset({"positional arguments", "arguments", "args"})
+_COMMAND_HEADERS = frozenset({"commands", "subcommands", "available commands"})
 _GENERIC_OPT_HEADERS = frozenset(
     {"options", "optional arguments", "command options", "flags", "general options"}
 )
@@ -27,8 +29,6 @@ _SKIP_HEADERS = frozenset(
     {
         "examples",
         "example",
-        "commands",
-        "subcommands",
         "environment",
         "environment variables",
         "exit status",
@@ -95,7 +95,7 @@ def _split_top_level(text: str, *, sep: str) -> list[str]:
 
 
 def _split_spec_and_help(body: str) -> tuple[str, str]:
-    """Split an option/positional specification from inline help on 2+ spaces or tab."""
+    """Split an option/positional specification from inline help on 2+ spaces, tab, or colon."""
     depth = 0
     idx = 0
     length = len(body)
@@ -109,20 +109,22 @@ def _split_spec_and_help(body: str) -> tuple[str, str]:
             return body[:idx].rstrip(), body[idx:].strip()
         elif depth == 0 and ch == " " and idx + 1 < length and body[idx + 1] == " ":
             return body[:idx].rstrip(), body[idx:].strip()
+        elif depth == 0 and ch == ":" and (idx + 1 == length or body[idx + 1].isspace()):
+            # Avoid splitting inside metavars like "<user:password>" (depth > 0 already protects those).
+            return body[:idx].rstrip(), body[idx + 1 :].strip()
         idx += 1
     return body.rstrip(), ""
 
 
 def _parse_choices(metavar: str) -> tuple[list[Any] | None, bool]:
-    """Extract choices from ``{a,b,c}``, ``<a|b|c>``, or ``(a|b|c)`` metavars."""
+    """Extract choices from ``{a,b,c}``, ``<a|b|c>``, ``(a|b|c)``, or bare ``a|b|c``."""
     stripped = metavar.strip()
-    is_multi = "..." in stripped or bool(re.search(r"\]\s*$", stripped) and re.search(r"\b\w+\s+\.\.\.", stripped))
+    is_multi = "..." in stripped
 
     m_brace = re.search(r"\{([^{}]+)\}", stripped)
     if m_brace:
         items = [item.strip() for item in m_brace.group(1).split(",") if item.strip()]
         if len(items) >= 2:
-            # Handle argparse repeated choices like "{a,b,c} [{a,b,c} ...]"
             multi = "..." in stripped or stripped.count("{") >= 2
             return items, multi
 
@@ -132,6 +134,12 @@ def _parse_choices(metavar: str) -> tuple[list[Any] | None, bool]:
         if len(items) >= 2:
             return items, is_multi
 
+    # Bare pipe-delimited choices (e.g. python3 --check-hash-based-pycs always|default|never)
+    if "|" in stripped and " " not in stripped and not stripped.startswith("["):
+        items = [item.strip() for item in stripped.split("|") if item.strip()]
+        if len(items) >= 2 and all(re.match(r"^[A-Za-z0-9._-]+$", item) for item in items):
+            return items, False
+
     return None, False
 
 
@@ -140,12 +148,28 @@ def _tokenize_name(name: str) -> set[str]:
     return {tok for tok in cleaned.split("_") if tok}
 
 
+def _fixed_arity_count(metavar: str) -> int | None:
+    stripped = metavar.strip()
+    if not stripped or any(ch in stripped for ch in "[]{}()<>|,"):
+        return None
+    if "..." in stripped:
+        return None
+    tokens = stripped.split()
+    if len(tokens) >= 2 and all(re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", t) for t in tokens):
+        return len(tokens)
+    return None
+
+
 def _infer_value_kind(dest: str, metavar: str) -> tuple[ParamKind, list[Any] | None, str | int | None]:
     choices, choice_multi = _parse_choices(metavar)
     if choices is not None:
         if choice_multi:
             return "multichoice", choices, "+"
         return "choice", choices, None
+
+    fixed_arity = _fixed_arity_count(metavar)
+    if fixed_arity is not None:
+        return "list", None, fixed_arity
 
     is_multi = "..." in metavar or bool(re.search(r"\b([A-Za-z_]\w*)\s+\[\1\s+\.\.\.\]", metavar))
     lower_dest = dest.lower()
@@ -169,16 +193,16 @@ def _infer_value_kind(dest: str, metavar: str) -> tuple[ParamKind, list[Any] | N
     return "text", None, nargs
 
 
-def _parse_option_spec(spec: str) -> tuple[list[str], str] | None:
-    """Parse an option specification like ``-o, --output FILE`` into ``(flags, metavar)``."""
+def _parse_option_spec(spec: str) -> tuple[list[str], str, bool] | None:
+    """Parse an option specification into ``(flags, metavar, optional_value)``."""
     raw_aliases = [part.strip() for part in _split_top_level(spec, sep=",") if part.strip()]
     if not raw_aliases:
         return None
 
     flags: list[str] = []
     metavar = ""
+    optional_value = False
 
-    # Support argparse mutually exclusive display like ``--color | --no-color``
     expanded_aliases: list[str] = []
     for alias in raw_aliases:
         if " | " in alias:
@@ -190,7 +214,6 @@ def _parse_option_spec(spec: str) -> tuple[list[str], str] | None:
         if not alias.startswith("-"):
             return None
 
-        # Check --[no-]flag [METAVAR]
         m_neg = re.match(r"^(--\[no-\][A-Za-z0-9][A-Za-z0-9_-]*)(.*)$", alias)
         if m_neg:
             tok = m_neg.group(1)
@@ -203,20 +226,19 @@ def _parse_option_spec(spec: str) -> tuple[list[str], str] | None:
                 metavar = rest.lstrip("=").strip()
             continue
 
-        # Check --flag=METAVAR or --flag[=METAVAR] or --flag METAVAR
         m_flag = FLAG_TOKEN_RE.match(alias)
         if not m_flag:
-            # Handle bare single-dash like "-"
             return None
         flag = m_flag.group(1)
         rest = alias[m_flag.end() :].strip()
         if flag not in flags:
             flags.append(flag)
         if rest:
-            if rest.startswith("="):
-                candidate = rest[1:].strip()
-            elif rest.startswith("[="):
+            if rest.startswith("[="):
                 candidate = rest[2:].rstrip("]").strip()
+                optional_value = True
+            elif rest.startswith("="):
+                candidate = rest[1:].strip()
             else:
                 candidate = rest
             if candidate and not metavar:
@@ -224,7 +246,7 @@ def _parse_option_spec(spec: str) -> tuple[list[str], str] | None:
 
     if not flags:
         return None
-    return flags, metavar
+    return flags, metavar, optional_value
 
 
 def _dest_from_flags(flags: list[str]) -> str:
@@ -253,10 +275,58 @@ def _is_skipped_flags(flags: list[str]) -> bool:
     return set(flags) <= {"-h", "--help"} or set(flags) <= {"-V", "--version"} or set(flags) == {"--version"}
 
 
+def _tokenize_usage(text: str) -> list[str]:
+    """Tokenize a usage line while keeping ``<...>``, ``[...]``, ``{...}``, and ``(...)`` atomic."""
+    tokens: list[str] = []
+    idx = 0
+    length = len(text)
+    pairs = {"[": "]", "<": ">", "{": "}", "(": ")"}
+
+    while idx < length:
+        while idx < length and text[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        start = idx
+        stack: list[str] = []
+        while idx < length:
+            ch = text[idx]
+            if ch in pairs:
+                stack.append(pairs[ch])
+            elif stack and ch == stack[-1]:
+                stack.pop()
+            elif not stack and ch.isspace():
+                break
+            idx += 1
+        tokens.append(text[start:idx])
+    return tokens
+
+
+def _is_usage_continuation(line: str, cmd_name: str, *, usage_col: int = 0) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if SECTION_HEADER_RE.match(line):
+        return False
+    # An indented option description like " -d, --data <data>  HTTP POST data" ends Usage:.
+    if stripped.startswith("-"):
+        return False
+    if stripped.startswith(("[", "<", "...", "{")):
+        return True
+    if cmd_name and (stripped == cmd_name or stripped.startswith(cmd_name + " ")):
+        return True
+    indent = len(line) - len(line.lstrip(" \t"))
+    if usage_col > 0 and indent >= usage_col:
+        return True
+    return False
+
+
 def _collect_continuation(
     lines: list[str],
     start_idx: int,
     base_indent: int,
+    *,
+    allow_col0: bool = False,
 ) -> tuple[list[str], int]:
     """Collect indented continuation lines belonging to the current option/positional entry."""
     collected: list[str] = []
@@ -264,14 +334,15 @@ def _collect_continuation(
     while idx < len(lines):
         line = lines[idx]
         if not line.strip():
-            # Keep only the first paragraph of help text so long man-page blocks stay readable.
             break
         if SECTION_HEADER_RE.match(line):
             break
         indent = len(line) - len(line.lstrip(" \t"))
         if indent <= base_indent:
             break
-        if indent <= 8 and (m_next := OPT_LINE_RE.match(line)) is not None:
+        if allow_col0 and OPT_LINE_COL0_RE.match(line):
+            break
+        if indent <= 8 and (m_next := OPT_LINE_INDENTED_RE.match(line)) is not None:
             next_body = m_next.group(2)
             next_spec, next_help = _split_spec_and_help(next_body)
             if _parse_option_spec(next_spec) is not None and (
@@ -287,14 +358,101 @@ def _collect_continuation(
     return collected, idx
 
 
-def _parse_usage_positionals(usage_lines: list[str]) -> list[Param]:
-    if not usage_lines:
-        return []
-    first = usage_lines[0].strip()
-    tokens = first.split()
+def _parse_usage_options(usage_lines: list[str]) -> list[Param]:
+    joined = " ".join(usage_lines)
+    tokens = _tokenize_usage(joined)
     if not tokens:
         return []
-    # Skip executable name (first token)
+    params: list[Param] = []
+    seen_dests: set[str] = set()
+
+    for tok in tokens[1:]:
+        if not (tok.startswith("[") and tok.endswith("]")):
+            continue
+        inner = tok[1:-1].strip()
+        if not inner.startswith("-"):
+            continue
+        parsed = _parse_option_spec(inner)
+        if parsed is None:
+            continue
+        flags, metavar, optional_value = parsed
+        if _is_skipped_flags(flags):
+            continue
+        dest = _dest_from_flags(flags)
+        if dest in seen_dests:
+            continue
+        seen_dests.add(dest)
+
+        if not metavar and _is_tristate_flags(flags):
+            kind: ParamKind = "tristate"
+            default: object = None
+            choices: list[Any] | None = None
+            nargs: str | int | None = None
+            const: object = None
+        elif not metavar:
+            kind = "flag"
+            default = False
+            choices = None
+            nargs = None
+            const = None
+        else:
+            kind, choices, nargs = _infer_value_kind(dest, metavar)
+            default = None
+            if optional_value:
+                nargs = "?"
+                const = ""
+            else:
+                const = None
+        params.append(
+            Param(
+                dest=dest,
+                flags=flags,
+                kind=kind,
+                default=default,
+                choices=choices,
+                nargs=nargs,
+                const=const,
+            )
+        )
+    return params
+
+
+def _usage_optional_map(usage_lines: list[str]) -> dict[str, str]:
+    """Map normalized positional names to ``'?'`` or ``'*'`` when bracketed in usage."""
+    optional: dict[str, str] = {}
+    for line in usage_lines:
+        for tok in _tokenize_usage(line):
+            if tok.startswith("[") and tok.endswith("]"):
+                inner = tok[1:-1].strip()
+                if inner.startswith("-"):
+                    continue
+                is_multi = "..." in inner
+                name = inner.replace("...", "").strip().strip("<>")
+                if re.match(r"^[A-Za-z_][A-Za-z0-9 _-]*$", name):
+                    dest = re.sub(r"[^a-zA-Z0-9]+", "_", name.lower()).strip("_")
+                    if dest:
+                        optional[dest] = "*" if is_multi else "?"
+    return optional
+
+
+def _usage_has_required_command(usage_lines: list[str]) -> bool:
+    joined = " ".join(usage_lines)
+    for tok in _tokenize_usage(joined)[1:]:
+        if tok in {"<command>", "COMMAND", "<subcommand>", "SUBCOMMAND"}:
+            return True
+    return False
+
+
+def _parse_usage_positionals(
+    usage_lines: list[str],
+    *,
+    has_subcommands: bool = False,
+) -> list[Param]:
+    if not usage_lines:
+        return []
+    tokens = _tokenize_usage(usage_lines[0].strip())
+    if not tokens:
+        return []
     tokens = tokens[1:]
     params: list[Param] = []
     seen_dests: set[str] = set()
@@ -306,10 +464,19 @@ def _parse_usage_positionals(usage_lines: list[str]) -> list[Param]:
         if tok == "--":
             continue
         lower = tok.lower()
-        if lower in {"[options]", "[options...]", "[option...]", "[flags]"}:
+        if lower in {
+            "[options]",
+            "[options...]",
+            "[option]",
+            "[option...]",
+            "[flags]",
+            "[args]",
+            "[<args>]",
+            "[arg]",
+            "...",
+        }:
             continue
         if tok.startswith("-"):
-            # Skip single option token and its value placeholder if present in usage line.
             if "=" not in tok and not tok.endswith("]"):
                 skip_next = True
             continue
@@ -336,13 +503,14 @@ def _parse_usage_positionals(usage_lines: list[str]) -> list[Param]:
         else:
             continue
 
-        if not name_raw or name_raw in {"...", "command", "COMMAND", "SUBCOMMAND"}:
+        if not name_raw or name_raw in {"..."}:
             continue
-        # Ignore stray closing tokens like "file...]" or bare punctuation
-        if not re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", name_raw):
+        if has_subcommands and name_raw.lower() in {"command", "subcommand", "args"}:
             continue
-        dest = name_raw.lower().replace("-", "_")
-        if dest in seen_dests:
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9 _-]*$", name_raw):
+            continue
+        dest = re.sub(r"[^a-zA-Z0-9]+", "_", name_raw.lower()).strip("_")
+        if not dest or dest in seen_dests:
             continue
         seen_dests.add(dest)
         kind, choices, _ = _infer_value_kind(dest, name_raw)
@@ -366,6 +534,12 @@ def _parse_usage_positionals(usage_lines: list[str]) -> list[Param]:
     return params
 
 
+def _is_option_section_header(header_low: str) -> bool:
+    if header_low in _GENERIC_OPT_HEADERS:
+        return True
+    return header_low.startswith(("options ", "options(", "optional arguments", "command options"))
+
+
 def parse_help_text(text: str, *, name: str) -> Command | None:
     """Parse ``--help`` output into a best-effort guessed ``Command`` schema."""
     cleaned = _strip_ansi(text)
@@ -375,8 +549,11 @@ def parse_help_text(text: str, *, name: str) -> Command | None:
 
     params: list[Param] = []
     seen_dests: set[str] = set()
+    subcommands: list[Command] = []
+    seen_subcommands: set[str] = set()
     usage_lines: list[str] = []
     found_pos_section = False
+    allow_prose_commands = False
 
     section = "preamble"
     current_group = ""
@@ -392,11 +569,18 @@ def parse_help_text(text: str, *, name: str) -> Command | None:
         if m_usage:
             rest = m_usage.group(1).strip()
             if rest:
+                cmd_name = rest.split()[0]
+                usage_col = line.find(rest) + len(cmd_name) + 1
                 usage_lines.append(rest)
                 idx += 1
-                while idx < len(lines) and lines[idx].startswith((" ", "\t")) and lines[idx].strip():
+                while idx < len(lines) and _is_usage_continuation(
+                    lines[idx], cmd_name, usage_col=usage_col
+                ):
                     usage_lines.append(lines[idx].strip())
                     idx += 1
+                if _usage_has_required_command(usage_lines):
+                    allow_prose_commands = True
+                section = "preamble"
             else:
                 section = "usage"
                 idx += 1
@@ -410,22 +594,47 @@ def parse_help_text(text: str, *, name: str) -> Command | None:
                 section = "positional"
                 found_pos_section = True
                 current_group = ""
+            elif header_low in _COMMAND_HEADERS or (
+                allow_prose_commands and bool(set(header_low.split()) & {"commands", "subcommands"})
+            ):
+                section = "commands"
+                current_group = ""
             elif header_low == "usage":
                 section = "usage"
             elif header_low in _SKIP_HEADERS:
                 section = "skip"
+            elif _is_option_section_header(header_low):
+                section = "options"
+                current_group = ""
             else:
                 section = "options"
-                current_group = "" if header_low in _GENERIC_OPT_HEADERS else header
+                current_group = header
             idx += 1
             continue
 
         if section == "usage":
-            usage_lines.append(stripped)
-            idx += 1
+            usage_cmd = usage_lines[0].split()[0] if usage_lines else ""
+            if not stripped.startswith("-") or not usage_lines:
+                usage_lines.append(stripped)
+                if _usage_has_required_command(usage_lines):
+                    allow_prose_commands = True
+                idx += 1
+                continue
+            if usage_cmd:
+                section = "options"
             continue
 
         if section == "skip":
+            idx += 1
+            continue
+
+        if section == "commands":
+            m_cmd = CMD_LINE_RE.match(line)
+            if m_cmd:
+                sub_name = m_cmd.group(2)
+                if sub_name not in seen_subcommands:
+                    seen_subcommands.add(sub_name)
+                    subcommands.append(Command(name=sub_name, params=[], guessed=True))
             idx += 1
             continue
 
@@ -472,12 +681,27 @@ def parse_help_text(text: str, *, name: str) -> Command | None:
             idx += 1
             continue
 
+        # Git-style grouped commands in preamble when usage references <command>
+        if section == "preamble" and allow_prose_commands:
+            m_cmd = CMD_LINE_RE.match(line)
+            if m_cmd and not stripped.startswith("-"):
+                sub_name = m_cmd.group(2)
+                if sub_name not in seen_subcommands:
+                    seen_subcommands.add(sub_name)
+                    subcommands.append(Command(name=sub_name, params=[], guessed=True))
+                idx += 1
+                continue
+
         # Option parsing (active in "options" and "preamble")
-        m_opt = OPT_LINE_RE.match(line)
+        m_opt = OPT_LINE_INDENTED_RE.match(line)
+        col0_match = False
+        if m_opt is None and section == "options":
+            m_opt = OPT_LINE_COL0_RE.match(line)
+            col0_match = m_opt is not None
+
         if m_opt:
             base_indent = len(line) - len(line.lstrip(" \t"))
             body = m_opt.group(2)
-            # In preamble, ignore lines like "---" horizontal rules or bullet lists "- item"
             if body.startswith("---"):
                 idx += 1
                 continue
@@ -486,34 +710,39 @@ def parse_help_text(text: str, *, name: str) -> Command | None:
             if parsed is None:
                 idx += 1
                 continue
-            flags, metavar = parsed
-            # Guard against prose lines starting with "- word" in preamble
+            flags, metavar, optional_value = parsed
             if section == "preamble" and not any(f.startswith("--") for f in flags) and not inline_help:
                 idx += 1
                 continue
             if _is_skipped_flags(flags):
-                _cont, next_idx = _collect_continuation(lines, idx + 1, base_indent)
+                _cont, next_idx = _collect_continuation(lines, idx + 1, base_indent, allow_col0=col0_match)
                 idx = next_idx
                 continue
 
-            cont, next_idx = _collect_continuation(lines, idx + 1, base_indent)
+            cont, next_idx = _collect_continuation(lines, idx + 1, base_indent, allow_col0=col0_match)
             help_text = " ".join([p for p in [inline_help, *cont] if p])
             idx = next_idx
 
-            # Handle single-line option wrapped where help is separated by single space only
             if not metavar and _is_tristate_flags(flags):
-                kind: ParamKind = "tristate"
+                kind = "tristate"
                 default: object = None
-                choices: list[Any] | None = None
+                choices = None
                 nargs = None
+                const: object = None
             elif not metavar:
                 kind = "flag"
                 default = False
                 choices = None
                 nargs = None
+                const = None
             else:
                 kind, choices, nargs = _infer_value_kind(_dest_from_flags(flags), metavar)
                 default = None
+                if optional_value:
+                    nargs = "?"
+                    const = ""
+                else:
+                    const = None
 
             dest = _dest_from_flags(flags)
             if dest in seen_dests:
@@ -532,22 +761,46 @@ def parse_help_text(text: str, *, name: str) -> Command | None:
                     nargs=nargs,
                     help=help_text,
                     group=current_group,
+                    const=const,
                 )
             )
             continue
 
         idx += 1
 
+    # Merge any options declared on the usage line (e.g. git --help) that weren't in an Options list.
+    for usage_opt in _parse_usage_options(usage_lines):
+        if usage_opt.dest not in seen_dests:
+            seen_dests.add(usage_opt.dest)
+            params.append(usage_opt)
+
+    # Cross-reference usage line optional brackets for positionals from a positional section.
+    if found_pos_section and usage_lines:
+        opt_map = _usage_optional_map(usage_lines)
+        for param in params:
+            if param.is_positional and param.dest in opt_map:
+                param.required = False
+                if param.nargs is None:
+                    param.nargs = opt_map[param.dest]
+
     if not found_pos_section and usage_lines:
-        for pos_param in _parse_usage_positionals(usage_lines):
+        for pos_param in _parse_usage_positionals(usage_lines, has_subcommands=bool(subcommands)):
             if pos_param.dest not in seen_dests:
                 seen_dests.add(pos_param.dest)
                 params.append(pos_param)
 
-    if not params:
+    if not params and not subcommands:
         return None
 
-    return Command(name=name, params=params, invocation="cli", guessed=True)
+    subcommand_required = bool(subcommands) and _usage_has_required_command(usage_lines)
+    return Command(
+        name=name,
+        params=params,
+        subcommands=subcommands,
+        invocation="cli",
+        guessed=True,
+        subcommand_required=subcommand_required,
+    )
 
 
 def discover_help(
@@ -556,7 +809,7 @@ def discover_help(
     python: str | Path | None = None,
     timeout: float = 5.0,
 ) -> Command | None:
-    """Invoke ``script_path --help`` with a timeout and parse the output as a guessed schema."""
+    """Invoke ``script_path --help`` with ``stdin=DEVNULL`` and a timeout, parsing as a guess."""
     script = Path(script_path).resolve()
     if not can_execute(script, python=python):
         return None
@@ -567,13 +820,7 @@ def discover_help(
         raise HelpParseError(str(exc)) from exc
 
     try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        proc = run_with_timeout(cmd, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise HelpTimeoutError(
             f"Timed out after {timeout}s running {script} --help"

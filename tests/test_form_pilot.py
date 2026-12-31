@@ -9,7 +9,16 @@ import sys
 from pathlib import Path
 
 from textual import events
-from textual.widgets import Button, Checkbox, DirectoryTree, Input, Select, SelectionList, Static, TextArea
+from textual.widgets import (
+    Button,
+    Checkbox,
+    DirectoryTree,
+    Input,
+    Select,
+    SelectionList,
+    Static,
+    TextArea,
+)
 
 from formrun.argv import build_argv
 from formrun.discover import discover_argparse
@@ -560,4 +569,62 @@ def test_pilot_guess_banner(tmp_path: Path) -> None:
     has_b2, sub_t2 = asyncio.run(scenario(verified_cmd))
     assert has_b2 is False
     assert "guessed" not in sub_t2
+
+
+def test_pilot_optional_const_required_subcommand_and_required_exclusive(tmp_path: Path) -> None:
+    from formrun.argv import USE_CONST
+
+    cmd = Command(
+        name="rich.py",
+        params=[
+            Param(
+                dest="color",
+                flags=["--color"],
+                kind="choice",
+                choices=["auto", "always", "never"],
+                default="auto",
+                nargs="?",
+                const="always",
+            ),
+            Param(dest="json", flags=["--json"], kind="flag"),
+            Param(dest="yaml", flags=["--yaml"], kind="flag"),
+        ],
+        subcommands=[Command(name="run", params=[])],
+        subcommand_required=True,
+        exclusive=[["json", "yaml"]],
+        required_exclusive=[["json", "yaml"]],
+    )
+
+    async def scenario() -> FormResult | None:
+        app = FormApp(cmd, script_path=tmp_path / "rich.py")
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause()
+            # Required subcommand disallows blank selection
+            sub_sel = app.query_one("#subcommand-select-0", Select)
+            assert sub_sel._allow_blank is False
+            # Required exclusive group blocks Run initially
+            run_btn = app.query_one("#run-button", Button)
+            assert run_btn.disabled is True
+            assert "One of the mutually exclusive" in str(
+                app.query_one("#validation-errors", Static).content
+            )
+
+            app.query_one("#field-json", Checkbox).value = True
+            app.query_one("#const-color", Checkbox).value = True
+            await pilot.pause()
+            assert run_btn.disabled is False
+            assert app.query_one("#field-color", Select).disabled is True
+            assert "--color" in str(app.query_one("#command-preview", Static).content)
+            assert "--color=" not in str(app.query_one("#command-preview", Static).content)
+
+            await pilot.press("ctrl+r")
+            await pilot.pause()
+        return app.return_value
+
+    result = asyncio.run(scenario())
+    assert result is not None
+    assert result.values["color"] == USE_CONST
+    assert result.values["json"] is True
+    assert result.subcommands == [("run", {})]
+
 

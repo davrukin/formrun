@@ -339,6 +339,132 @@ def _build_param(
     )
 
 
+_CLI_FRAMEWORK_MODULES = frozenset(
+    {
+        "argparse",
+        "click",
+        "typer",
+        "optparse",
+        "docopt",
+        "fire",
+        "cyclopts",
+        "getopt",
+        "plac",
+        "argh",
+        "defopt",
+    }
+)
+
+
+def _is_main_guard(node: ast.If) -> bool:
+    test = node.test
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return False
+    if not isinstance(test.ops[0], ast.Eq):
+        return False
+    left, right = test.left, test.comparators[0]
+    return (
+        isinstance(left, ast.Name)
+        and left.id == "__name__"
+        and isinstance(right, ast.Constant)
+        and right.value == "__main__"
+    ) or (
+        isinstance(right, ast.Name)
+        and right.id == "__name__"
+        and isinstance(left, ast.Constant)
+        and left.value == "__main__"
+    )
+
+
+def _is_call_to_main(expr: ast.expr) -> bool:
+    return isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "main"
+
+
+def _is_exit_call(expr: ast.expr, sys_aliases: set[str]) -> bool:
+    if not isinstance(expr, ast.Call):
+        return False
+    func = expr.func
+    is_exit = (
+        (isinstance(func, ast.Name) and func.id in {"exit", "SystemExit"})
+        or (
+            isinstance(func, ast.Attribute)
+            and func.attr == "exit"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in sys_aliases
+        )
+    )
+    if not is_exit:
+        return False
+    if not expr.args:
+        return True
+    if len(expr.args) == 1:
+        arg = expr.args[0]
+        return _is_call_to_main(arg) or isinstance(arg, ast.Constant)
+    return False
+
+
+def _is_trivial_main_guard(node: ast.If, sys_aliases: set[str]) -> bool:
+    if node.orelse:
+        return False
+    for stmt in node.body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr) and (
+            _is_call_to_main(stmt.value) or _is_exit_call(stmt.value, sys_aliases)
+        ):
+            continue
+        if isinstance(stmt, ast.Raise):
+            exc = stmt.exc
+            if exc is None:
+                return False
+            if isinstance(exc, ast.Name) and exc.id == "SystemExit":
+                continue
+            if _is_exit_call(exc, sys_aliases) and isinstance(exc.func, ast.Name) and exc.func.id == "SystemExit":
+                continue
+            return False
+        return False
+    return True
+
+
+def _has_cli_indicators(tree: ast.Module) -> bool:
+    sys_aliases: set[str] = set()
+    argv_aliases: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root in _CLI_FRAMEWORK_MODULES:
+                    return True
+                if alias.name == "sys":
+                    sys_aliases.add(alias.asname or "sys")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root = node.module.split(".", 1)[0]
+            if root in _CLI_FRAMEWORK_MODULES:
+                return True
+            if node.module == "sys":
+                for alias in node.names:
+                    if alias.name == "argv":
+                        argv_aliases.add(alias.asname or "argv")
+
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "argv"
+            and isinstance(node.value, ast.Name)
+            and node.value.id in sys_aliases
+        ):
+            return True
+        if isinstance(node, ast.Name) and node.id in argv_aliases:
+            return True
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.If) and _is_main_guard(stmt):
+            if not _is_trivial_main_guard(stmt, sys_aliases):
+                return True
+    return False
+
+
 def discover_typed_main(script_path: str | Path) -> Command | None:
     """Discover parameters from a top-level typed ``def main(...)`` via AST only."""
     path = Path(script_path)
@@ -346,6 +472,9 @@ def discover_typed_main(script_path: str | Path) -> Command | None:
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(path))
     except (OSError, UnicodeDecodeError, SyntaxError):
+        return None
+
+    if _has_cli_indicators(tree):
         return None
 
     symbols, modules = _collect_imports(tree)
@@ -356,7 +485,7 @@ def discover_typed_main(script_path: str | Path) -> Command | None:
         if isinstance(node, ast.FunctionDef) and node.name == "main":
             main_func = node
 
-    if main_func is None:
+    if main_func is None or main_func.decorator_list:
         return None
 
     fn_args = main_func.args
@@ -370,7 +499,7 @@ def discover_typed_main(script_path: str | Path) -> Command | None:
     for idx, arg in enumerate(pos_args):
         default_node = defaults[idx - first_default_idx] if idx >= first_default_idx else None
         all_params.append((arg, default_node))
-    for arg, default_node in zip(fn_args.kwonlyargs, fn_args.kw_defaults):
+    for arg, default_node in zip(fn_args.kwonlyargs, fn_args.kw_defaults, strict=True):
         all_params.append((arg, default_node))
 
     if not all_params:

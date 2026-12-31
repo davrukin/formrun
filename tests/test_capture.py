@@ -245,3 +245,138 @@ def test_resolve_python_precedence(tmp_path: Path) -> None:
     # Explicit --python overrides .venv
     custom = tmp_path / "custom-python"
     assert resolve_python(script, custom) == custom
+
+
+def test_indirect_local_argparse_import_detected_and_captured(tmp_path: Path) -> None:
+    helper = tmp_path / "cli_helper.py"
+    helper.write_text(
+        "import argparse\n"
+        "def make_parser():\n"
+        "    p = argparse.ArgumentParser(prog='entry.py')\n"
+        "    p.add_argument('--who', default='world')\n"
+        "    return p\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "entry.py"
+    entry.write_text(
+        "from cli_helper import make_parser\n"
+        "p = make_parser()\n"
+        "p.parse_args()\n",
+        encoding="utf-8",
+    )
+    assert imports_argparse(entry) is True
+    cmd = discover_argparse(entry)
+    assert cmd is not None
+    assert [p.dest for p in cmd.params] == ["who"]
+
+
+def test_discover_library_api_fails_closed_without_confirm(tmp_path: Path) -> None:
+    from formrun.discover import DiscoveryConfirmationRequiredError, discover, discover_with_source
+
+    sentinel = tmp_path / "ran.txt"
+    script = tmp_path / "side_effect.py"
+    script.write_text(
+        "import argparse\n"
+        "from pathlib import Path\n"
+        f"Path({str(sentinel)!r}).write_text('RAN', encoding='utf-8')\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--x')\n"
+        "p.parse_args()\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DiscoveryConfirmationRequiredError):
+        discover(script)
+    assert not sentinel.exists()
+
+    with pytest.raises(DiscoveryConfirmationRequiredError):
+        discover_with_source(script)
+    assert not sentinel.exists()
+
+    cmd = discover(script, allow_exec=True)
+    assert cmd is not None
+    assert sentinel.exists()
+
+
+def test_capture_uses_script_cwd_and_stdin_devnull(tmp_path: Path) -> None:
+    data = tmp_path / "needed.txt"
+    data.write_text("hello", encoding="utf-8")
+    script = tmp_path / "needs_cwd_and_stdin.py"
+    script.write_text(
+        "import argparse, sys\n"
+        "from pathlib import Path\n"
+        "assert Path('needed.txt').read_text(encoding='utf-8') == 'hello'\n"
+        "_ = sys.stdin.read()\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--ok', action='store_true')\n"
+        "p.parse_args()\n",
+        encoding="utf-8",
+    )
+    cmd = discover_argparse(script, timeout=3.0)
+    assert cmd is not None
+    assert [p.dest for p in cmd.params] == ["ok"]
+
+
+def test_capture_missing_python_raises_capture_error(tmp_path: Path) -> None:
+    script = tmp_path / "simple.py"
+    script.write_text(
+        "import argparse\nargparse.ArgumentParser().parse_args()\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CaptureError, match="Failed to run capture interpreter"):
+        discover_argparse(script, python=tmp_path / "does-not-exist-python")
+
+
+def test_capture_timeout_kills_spawned_child_process_group(tmp_path: Path) -> None:
+    import time
+
+    pid_file = tmp_path / "child.pid"
+    script = tmp_path / "spawns_child.py"
+    script.write_text(
+        "import argparse, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
+        "time.sleep(30)\n"
+        "argparse.ArgumentParser().parse_args()\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CaptureTimeoutError):
+        discover_argparse(script, timeout=0.5)
+
+    assert pid_file.is_file()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    # Give kernel a brief moment to finalize process group termination
+    alive = True
+    for _ in range(20):
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.05)
+    assert alive is False
+
+
+def test_capture_const_required_subcommand_and_required_exclusive(tmp_path: Path) -> None:
+    script = tmp_path / "rich_argparse.py"
+    script.write_text(
+        "import argparse\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--color', nargs='?', const='always', default='auto', choices=['auto', 'always', 'never'])\n"
+        "mx = p.add_mutually_exclusive_group(required=True)\n"
+        "mx.add_argument('--json', action='store_true')\n"
+        "mx.add_argument('--yaml', action='store_true')\n"
+        "sub = p.add_subparsers(dest='cmd', required=True)\n"
+        "sub.add_parser('run')\n"
+        "p.parse_args()\n",
+        encoding="utf-8",
+    )
+    cmd = discover_argparse(script)
+    assert cmd is not None
+    assert cmd.subcommand_required is True
+    assert cmd.required_exclusive == [["json", "yaml"]]
+    color_param = next(p for p in cmd.params if p.dest == "color")
+    assert color_param.nargs == "?"
+    assert color_param.const == "always"
+    assert color_param.default == "auto"
+
