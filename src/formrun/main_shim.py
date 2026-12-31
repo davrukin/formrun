@@ -76,10 +76,15 @@ def invoke(script_path: str, payload_json: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if len(args) != 2:
-        sys.stderr.write("usage: main_shim.py <script_path> <payload_json>\n")
-        return 2
-    return invoke(args[0], args[1])
+    if len(args) == 3 and args[1] == "--payload-file":
+        payload_json = pathlib.Path(args[2]).read_text(encoding="utf-8")
+        return invoke(args[0], payload_json)
+    if len(args) == 2:
+        return invoke(args[0], args[1])
+    sys.stderr.write(
+        "usage: main_shim.py <script_path> (<payload_json> | --payload-file <json_path>)\n"
+    )
+    return 2
 
 
 if __name__ == "__main__":

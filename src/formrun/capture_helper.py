@@ -129,12 +129,14 @@ def _serialize_parser(
 
     params: list[dict[str, Any]] = []
     subcommands: list[dict[str, Any]] = []
+    subcommand_required = False
 
     for action in parser._actions:
         if _is_skipped_action(action):
             continue
 
         if isinstance(action, argparse._SubParsersAction):
+            subcommand_required = bool(action.required)
             seen_subparsers: set[int] = set()
             for sub_name, sub_parser in (action.choices or {}).items():
                 if not isinstance(sub_parser, argparse.ArgumentParser):
@@ -158,6 +160,14 @@ def _serialize_parser(
         )
         kind = _infer_kind(action, takes_multiple=takes_multiple)
 
+        const_val: Any = None
+        if kind not in ("flag", "tristate") and action.nargs == "?" and action.const is not None:
+            const_val = (
+                _convert_json_safe(action.const)
+                if _is_directly_json_safe(action.const)
+                else repr(action.const)
+            )
+
         params.append(
             {
                 "dest": action.dest,
@@ -170,10 +180,12 @@ def _serialize_parser(
                 "repeat": is_repeat,
                 "help": action.help if isinstance(action.help, str) else "",
                 "group": group_by_action_id.get(id(action), ""),
+                "const": const_val,
             }
         )
 
     exclusive: list[list[str]] = []
+    required_exclusive: list[list[str]] = []
     for mx_group in parser._mutually_exclusive_groups:
         dests: list[str] = []
         seen_dests: set[str] = set()
@@ -185,12 +197,16 @@ def _serialize_parser(
                 dests.append(action.dest)
         if len(dests) >= 2:
             exclusive.append(dests)
+            if mx_group.required:
+                required_exclusive.append(dests)
 
     return {
         "name": cmd_name,
         "params": params,
         "subcommands": subcommands,
         "exclusive": exclusive,
+        "subcommand_required": subcommand_required,
+        "required_exclusive": required_exclusive,
     }
 
 

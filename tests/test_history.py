@@ -45,6 +45,7 @@ def test_history_saves_with_0600_and_never_persists_secrets(tmp_path: Path) -> N
     )
     assert path == history_path_for(script, state_dir=state_dir)
     assert path.suffix == ".json"
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     mode = stat.S_IMODE(path.stat().st_mode)
     assert mode == 0o600
 

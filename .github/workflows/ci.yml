@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync
+      - run: uv run ruff check src tests
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv python install ${{ matrix.python-version }}
+      - run: uv sync --python ${{ matrix.python-version }}
+      - run: uv run pytest -v
+      - run: |
+          uv run python -I src/formrun/capture_helper.py tests/fixtures/all_actions.py /tmp/formrun_ci_check.json
+          rm /tmp/formrun_ci_check.json
+      - run: |
+          uv run python -I src/formrun/main_shim.py tests/fixtures/typed_script.py '{"kwargs": {"input_file": "/tmp/a.txt", "count": 0}, "types": {"input_file": "path"}}'
+      - run: uv build

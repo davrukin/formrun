@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import shutil
 import sys
@@ -10,12 +11,39 @@ from pathlib import Path
 
 import pytest
 
-from formrun.cli import main
-from formrun.discover import sidecar_path_for
+from formrun import __version__
+from formrun.cli import EXIT_CANCELLED, main
+from formrun.discover import save_sidecar, sidecar_path_for
 from formrun.form import FormResult
 from formrun.history import history_path_for
+from formrun.schema import Command, Param
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
+
+def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0
+    assert __version__ in capsys.readouterr().out
+
+
+def test_missing_python_exits_cleanly_before_confirm(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    script = (FIXTURES_DIR / "exclusive_group.py").resolve()
+    prompt_called = False
+
+    def confirm(_path: Path) -> bool:
+        nonlocal prompt_called
+        prompt_called = True
+        return True
+
+    rc = main([str(script), "--python", "/no/such/python-interpreter"], confirm=confirm)
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert prompt_called is False
+    assert "interpreter not found" in captured.err.lower()
 
 
 def test_dry_run_prints_command_and_asks_confirmation(
@@ -39,6 +67,53 @@ def test_dry_run_prints_command_and_asks_confirmation(
     assert code == 0
     assert confirmed == [script]
     assert captured.out.strip() == shlex.join([sys.executable, str(script), "--json", "--id=7"])
+
+
+def test_noninteractive_yes_no_tui_set_and_subcommand(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    script = (FIXTURES_DIR / "subcommands.py").resolve()
+    state_dir = tmp_path / "state"
+    rc = main(
+        [
+            str(script),
+            "--yes",
+            "--no-tui",
+            "--subcommand",
+            "db",
+            "--subcommand",
+            "migrate",
+            "--set",
+            "verbose=true",
+            "--set",
+            "revision=rev99",
+            "--dry-run",
+        ],
+        state_dir=state_dir,
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "--verbose db migrate --revision=rev99" in captured.out
+    assert not history_path_for(script, state_dir=state_dir).exists()
+
+
+def test_dry_run_with_closed_stdin_runs_noninteractively(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import io
+
+    script = (FIXTURES_DIR / "exclusive_group.py").resolve()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    rc = main(
+        [str(script), "--yes", "--dry-run", "--set", "json=true"],
+        state_dir=tmp_path / "state",
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "--json" in captured.out
 
 
 def test_run_executes_script_and_returns_exit_code(
@@ -72,7 +147,6 @@ def test_run_executes_script_and_returns_exit_code(
     assert "--token=***" in captured.out
     assert json.loads(out_file.read_text(encoding="utf-8")) == {"token": "my-secret", "code": 5}
 
-    # History saved non-secret 'code' and excluded 'token'
     hist_text = history_path_for(script, state_dir=state_dir).read_text(encoding="utf-8")
     assert "my-secret" not in hist_text
     assert '"code": 5' in hist_text
@@ -84,7 +158,7 @@ def test_run_executes_script_and_returns_exit_code(
         run_form=lambda _cmd, _script, _py, _dry, hv, _hs: (seen_initial.append(hv) or None),
         state_dir=state_dir,
     )
-    assert rc2 == 0
+    assert rc2 == EXIT_CANCELLED
     assert seen_initial == [{"code": 5}]
 
 
@@ -118,7 +192,6 @@ def test_save_sidecar_skips_confirm_on_next_run(
     assert confirm_calls == 1
     assert sidecar_path_for(script).is_file()
 
-    # Second run loads sidecar without calling confirm
     rc2 = main(
         [str(script), "--dry-run"],
         confirm=confirm,
@@ -129,6 +202,25 @@ def test_save_sidecar_skips_confirm_on_next_run(
     assert confirm_calls == 1
     captured = capsys.readouterr()
     assert "saved sidecar" in captured.err.lower()
+
+
+def test_unreviewed_guessed_sidecar_warns_on_stderr(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    script = tmp_path / "tool.sh"
+    script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    script.chmod(0o755)
+    save_sidecar(
+        script,
+        Command(name="tool.sh", params=[Param(dest="x", flags=["--x"], kind="flag")], guessed=True),
+    )
+    rc = main(
+        [str(script), "--dry-run", "--no-tui"],
+        state_dir=tmp_path / "state",
+    )
+    assert rc == 0
+    assert "unreviewed --help guess" in capsys.readouterr().err.lower()
 
 
 def test_typed_main_runs_via_cli_without_confirm(
@@ -161,7 +253,7 @@ def test_typed_main_runs_via_cli_without_confirm(
     assert json.loads(out_file.read_text(encoding="utf-8"))["input_is_path"] is True
 
 
-def test_cancelled_form_returns_zero_without_running_or_saving_history(
+def test_cancelled_form_returns_distinct_exit_code_without_running_or_saving_history(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -174,7 +266,7 @@ def test_cancelled_form_returns_zero_without_running_or_saving_history(
         state_dir=state_dir,
     )
     captured = capsys.readouterr()
-    assert code == 0
+    assert code == EXIT_CANCELLED
     assert captured.out == ""
     assert not history_path_for(script, state_dir=state_dir).exists()
 
@@ -267,7 +359,6 @@ def test_help_executable_saves_guess_sidecar_and_reuses_on_next_run(
     assert raw.startswith("# Auto-generated guess")
     assert "guessed = true" in raw
 
-    # Second run loads saved sidecar without confirming again
     rc2 = main(
         [str(tool), "--dry-run"],
         confirm=confirm,
@@ -281,14 +372,13 @@ def test_help_executable_saves_guess_sidecar_and_reuses_on_next_run(
     )
     assert rc2 == 0
     assert confirm_calls == 1
+    assert "unreviewed --help guess" in capsys.readouterr().err.lower()
 
 
 def test_path_lookup_resolves_bare_command_name(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import os
-
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     tool = bin_dir / "my-formrun-tool"

@@ -102,7 +102,7 @@ def test_discover_typed_main_skips_unrepresentable(tmp_path: Path, source: str) 
 
 def test_discover_typed_main_skips_dict_fixture() -> None:
     assert discover_typed_main(FIXTURES_DIR / "typed_unrepresentable.py") is None
-    assert discover_with_source(FIXTURES_DIR / "typed_unrepresentable.py") is None
+    assert discover_with_source(FIXTURES_DIR / "typed_unrepresentable.py", allow_exec=True) is None
 
 
 def test_main_shim_is_stdlib_only() -> None:
@@ -211,3 +211,62 @@ def test_main_shim_passes_none_for_required_nullable_param(tmp_path: Path) -> No
     )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(out_file.read_text(encoding="utf-8")) == {"opt": None}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import click\ndef main(name: str): pass\n",
+        "from typer import run\ndef main(name: str): pass\n",
+        "import getopt\ndef main(name: str): pass\n",
+        "def dec(fn): return fn\n@dec\ndef main(name: str): pass\n",
+        "import sys\ndef main(name: str):\n    print(sys.argv)\n",
+        "def main(name: str): pass\nif __name__ == '__main__':\n    print('setup')\n    main('x')\n",
+    ],
+)
+def test_discover_typed_main_skips_cli_scripts(tmp_path: Path, source: str) -> None:
+    script = tmp_path / "cli_like.py"
+    script.write_text(source, encoding="utf-8")
+    assert discover_typed_main(script) is None
+
+
+def test_typed_main_passes_secret_via_private_payload_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stat
+
+    script = tmp_path / "secret_main.py"
+    script.write_text(
+        "def main(api_key: str) -> int:\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    cmd = discover_typed_main(script)
+    assert cmd is not None
+
+    seen_cmds: list[list[str]] = []
+    seen_modes: list[int] = []
+    seen_paths: list[Path] = []
+
+    real_run = subprocess.run
+
+    def spy_run(args, *pargs, **kwargs):
+        cmd_list = list(args)
+        seen_cmds.append(cmd_list)
+        if "--payload-file" in cmd_list:
+            p_path = Path(cmd_list[cmd_list.index("--payload-file") + 1])
+            seen_paths.append(p_path)
+            seen_modes.append(stat.S_IMODE(p_path.stat().st_mode))
+            assert "MEGA-SECRET" not in " ".join(cmd_list)
+            assert "MEGA-SECRET" in p_path.read_text(encoding="utf-8")
+        return real_run(args, *pargs, **kwargs)
+
+    monkeypatch.setattr("formrun.run.subprocess.run", spy_run)
+    buf = io.StringIO()
+    rc = run_command(script, cmd, {"api_key": "MEGA-SECRET"}, stream=buf)
+    assert rc == 0
+    assert "MEGA-SECRET" not in buf.getvalue()
+    assert seen_modes == [0o600]
+    assert not seen_paths[0].exists()
+

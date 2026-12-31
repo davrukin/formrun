@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from pathlib import PurePath
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 from formrun.schema import Command, Param
 
 SECRET_MASK = "***"
+USE_CONST = "__formrun_const__"
 
 
 class ArgvError(ValueError):
@@ -19,7 +21,8 @@ class ArgvError(ValueError):
         super().__init__("; ".join(self.errors))
 
 
-def _is_sequence_value(value: Any) -> bool:
+def is_sequence_value(value: Any) -> bool:
+    """Return True if ``value`` is a non-string/bytes sequence."""
     return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
 
 
@@ -61,7 +64,8 @@ def _normalize_scalar(value: Any) -> Any:
     return value
 
 
-def _scalars_equal(left: Any, right: Any) -> bool:
+def scalars_equal(left: Any, right: Any) -> bool:
+    """Compare scalar values cleanly without conflating ``bool`` with ``int``."""
     left_n = _normalize_scalar(left)
     right_n = _normalize_scalar(right)
     if type(left_n) is bool or type(right_n) is bool:
@@ -75,18 +79,20 @@ def _scalars_equal(left: Any, right: Any) -> bool:
     return left_n == right_n
 
 
-def _matches_default(param: Param, value: Any) -> bool:
+def matches_default(param: Param, value: Any) -> bool:
+    """Return True if ``value`` matches ``param.default``."""
     default = param.default
     if default is None:
         return False
-    if _is_sequence_value(default) and _is_sequence_value(value):
+    if is_sequence_value(default) and is_sequence_value(value):
         if len(default) != len(value):
             return False
-        return all(_scalars_equal(a, b) for a, b in zip(value, default))
-    return _scalars_equal(value, default)
+        return all(scalars_equal(a, b) for a, b in zip(value, default, strict=True))
+    return scalars_equal(value, default)
 
 
-def _normalize_tristate(param: Param, value: Any) -> tuple[bool | None, str | None]:
+def normalize_tristate(param: Param, value: Any) -> tuple[bool | None, str | None]:
+    """Normalize a tristate input to ``True``/``False``/``None``, or return an error."""
     if value is None or value == "default":
         return None, None
     if value is True or value == "on":
@@ -96,6 +102,37 @@ def _normalize_tristate(param: Param, value: Any) -> tuple[bool | None, str | No
     return None, (
         f"Invalid value {value!r} for {param.dest!r}; expected 'default', 'on', 'off', True, False, or None"
     )
+
+
+def _validate_scalar_value(param: Param, value: Any) -> str | None:
+    if param.kind == "int":
+        if isinstance(value, bool):
+            return f"Invalid integer value {value!r} for {param.dest!r}"
+        if isinstance(value, int):
+            pass
+        elif isinstance(value, str):
+            try:
+                int(value.strip())
+            except ValueError:
+                return f"Invalid integer value {value!r} for {param.dest!r}"
+        else:
+            return f"Invalid integer value {value!r} for {param.dest!r}"
+    elif param.kind == "float":
+        if isinstance(value, bool):
+            return f"Invalid number value {value!r} for {param.dest!r}"
+        try:
+            parsed = float(value) if isinstance(value, (int, float, str)) else math.nan
+        except ValueError:
+            return f"Invalid number value {value!r} for {param.dest!r}"
+        if not math.isfinite(parsed):
+            return f"Invalid number value {value!r} for {param.dest!r}"
+
+    if param.choices is not None:
+        if not any(scalars_equal(value, choice) for choice in param.choices):
+            valid = ", ".join(repr(c) for c in param.choices)
+            return f"Invalid choice {value!r} for {param.dest!r} (choose from {valid})"
+
+    return None
 
 
 def _parse_count(param: Param, value: Any) -> tuple[int | None, str | None]:
@@ -135,7 +172,7 @@ def _build_option(
         return ([_preferred_flag(param)] if bool(value) else []), None
 
     if param.kind == "tristate":
-        norm, err = _normalize_tristate(param, value)
+        norm, err = normalize_tristate(param, value)
         if err is not None:
             return [], err
         if norm is None:
@@ -151,6 +188,9 @@ def _build_option(
         return [pos_flag if norm else neg_flag], None
 
     flag = _preferred_flag(param)
+
+    if param.nargs == "?" and param.const is not None and value == USE_CONST:
+        return [flag], None
 
     if param.kind == "count":
         count, err = _parse_count(param, value)
@@ -170,26 +210,33 @@ def _build_option(
             if param.required:
                 return [], f"Missing required option {param.dest!r} ({flag})"
             return [], None
-        if not _is_sequence_value(value):
+        if not is_sequence_value(value):
             return [], f"Expected a list of values for repeatable option {param.dest!r}"
         items = list(value)
         if not items:
             if param.required:
                 return [], f"Missing required option {param.dest!r} ({flag})"
             return [], None
-        if not param.required and _matches_default(param, items):
+        if not param.required and matches_default(param, items):
             return [], None
         tokens: list[str] = []
         if isinstance(param.nargs, int) and not isinstance(param.nargs, bool) and param.nargs > 1:
             for item in items:
-                if not _is_sequence_value(item) or len(item) != param.nargs:
+                if not is_sequence_value(item) or len(item) != param.nargs:
                     return [], (
                         f"Option {param.dest!r} expects items of length {param.nargs}, got {item!r}"
                     )
+                for sub_item in item:
+                    val_err = _validate_scalar_value(param, sub_item)
+                    if val_err is not None:
+                        return [], val_err
                 tokens.append(flag)
                 tokens.extend(_emit_value(param, x, mask_secrets=mask_secrets) for x in item)
         else:
             for item in items:
+                val_err = _validate_scalar_value(param, item)
+                if val_err is not None:
+                    return [], val_err
                 tokens.extend(
                     _format_single_option(flag, _emit_value(param, item, mask_secrets=mask_secrets))
                 )
@@ -200,7 +247,7 @@ def _build_option(
             if param.required:
                 return [], f"Missing required option {param.dest!r} ({flag})"
             return [], None
-        if not _is_sequence_value(value):
+        if not is_sequence_value(value):
             return [], f"Expected a list of values for multi-value option {param.dest!r}"
         items = list(value)
         if not items:
@@ -211,11 +258,15 @@ def _build_option(
             return [], (
                 f"Option {param.dest!r} expects exactly {param.nargs} values, got {len(items)}"
             )
-        if not param.required and _matches_default(param, items):
+        for item in items:
+            val_err = _validate_scalar_value(param, item)
+            if val_err is not None:
+                return [], val_err
+        if not param.required and matches_default(param, items):
             return [], None
         return [flag, *(_emit_value(param, item, mask_secrets=mask_secrets) for item in items)], None
 
-    if param.nargs == 1 and _is_sequence_value(value):
+    if param.nargs == 1 and is_sequence_value(value):
         items = list(value)
         if not items:
             if param.required:
@@ -223,11 +274,14 @@ def _build_option(
             return [], None
         if len(items) != 1:
             return [], f"Option {param.dest!r} expects exactly 1 value, got {len(items)}"
-        if not param.required and _matches_default(param, items):
+        val_err = _validate_scalar_value(param, items[0])
+        if val_err is not None:
+            return [], val_err
+        if not param.required and matches_default(param, items):
             return [], None
         value = items[0]
     elif param.nargs == 1 and isinstance(param.default, list) and len(param.default) == 1:
-        if not param.required and _scalars_equal(value, param.default[0]):
+        if not param.required and scalars_equal(value, param.default[0]):
             return [], None
 
     if value is None or (value == "" and param.default is None):
@@ -235,7 +289,11 @@ def _build_option(
             return [], f"Missing required option {param.dest!r} ({flag})"
         return [], None
 
-    if not param.required and _matches_default(param, value):
+    val_err = _validate_scalar_value(param, value)
+    if val_err is not None:
+        return [], val_err
+
+    if not param.required and matches_default(param, value):
         return [], None
 
     return _format_single_option(flag, _emit_value(param, value, mask_secrets=mask_secrets)), None
@@ -259,7 +317,7 @@ def _build_positional(
             if param.required:
                 return [], False, f"Missing required positional {param.dest!r}"
             return [], False, None
-        if not _is_sequence_value(value):
+        if not is_sequence_value(value):
             return [], False, f"Expected a list of values for positional {param.dest!r}"
         items = list(value)
         if not items:
@@ -270,11 +328,15 @@ def _build_positional(
             return [], False, (
                 f"Positional {param.dest!r} expects exactly {param.nargs} values, got {len(items)}"
             )
-        if not param.required and _matches_default(param, items):
+        for item in items:
+            val_err = _validate_scalar_value(param, item)
+            if val_err is not None:
+                return [], False, val_err
+        if not param.required and matches_default(param, items):
             return [], False, None
         return [_emit_value(param, item, mask_secrets=mask_secrets) for item in items], True, None
 
-    if param.nargs == 1 and _is_sequence_value(value):
+    if param.nargs == 1 and is_sequence_value(value):
         items = list(value)
         if not items:
             if param.required:
@@ -289,7 +351,11 @@ def _build_positional(
             return [], False, f"Missing required positional {param.dest!r}"
         return [], False, None
 
-    if not param.required and _matches_default(param, value):
+    val_err = _validate_scalar_value(param, value)
+    if val_err is not None:
+        return [], False, val_err
+
+    if not param.required and matches_default(param, value):
         return [], False, None
 
     return [_emit_value(param, value, mask_secrets=mask_secrets)], True, None
@@ -329,11 +395,24 @@ def _build_level(
                 option_tokens.extend(tokens)
                 filled_dests.add(param.dest)
 
+    checked_mx: set[tuple[str, ...]] = set()
     for group in command.exclusive:
+        checked_mx.add(tuple(group))
         active = [dest for dest in group if dest in filled_dests]
         if len(active) >= 2:
             errors.append(
                 f"Mutually exclusive parameters cannot be set together: {', '.join(active)}"
+            )
+
+    for group in command.required_exclusive:
+        active = [dest for dest in group if dest in filled_dests]
+        if tuple(group) not in checked_mx and len(active) >= 2:
+            errors.append(
+                f"Mutually exclusive parameters cannot be set together: {', '.join(active)}"
+            )
+        if len(active) == 0:
+            errors.append(
+                f"One of the mutually exclusive parameters is required: {', '.join(group)}"
             )
 
     last_supplied_idx = -1
@@ -348,7 +427,7 @@ def _build_level(
         if supplied:
             positional_tokens.extend(tokens)
         else:
-            if param.default is not None and not _is_sequence_value(param.default):
+            if param.default is not None and not is_sequence_value(param.default):
                 positional_tokens.append(
                     _emit_value(param, param.default, mask_secrets=mask_secrets)
                 )
@@ -380,6 +459,11 @@ def _build_level(
                     mask_secrets=mask_secrets,
                 )
             )
+    elif command.subcommands and command.subcommand_required:
+        valid = ", ".join(sub.name for sub in command.subcommands)
+        errors.append(
+            f"Missing required subcommand for {command.name!r} (choose from {valid})"
+        )
 
     return argv
 
@@ -408,3 +492,16 @@ def build_argv(
     if errors:
         raise ArgvError(errors)
     return argv
+
+
+__all__ = [
+    "SECRET_MASK",
+    "USE_CONST",
+    "ArgvError",
+    "build_argv",
+    "is_sequence_value",
+    "matches_default",
+    "normalize_tristate",
+    "scalars_equal",
+    "validate_values",
+]

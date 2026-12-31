@@ -43,4 +43,4 @@ def main(
 
 
 if __name__ == "__main__":
-    raise RuntimeError("must not run __main__ block when invoked via main_shim")
+    main(Path("/must-not-run"))

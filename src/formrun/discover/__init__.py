@@ -35,6 +35,28 @@ class DiscoveryAbortedError(DiscoveryError):
     """Raised when the user declines confirmation before executing a target for discovery."""
 
 
+class DiscoveryConfirmationRequiredError(DiscoveryAbortedError):
+    """Raised when discovery would execute a target without ``confirm`` or ``allow_exec=True``."""
+
+
+def _authorize_execution(
+    script: Path,
+    prompter: Callable[[Path], bool] | None,
+    *,
+    allow_exec: bool,
+) -> None:
+    if prompter is not None:
+        if not prompter(script):
+            raise DiscoveryAbortedError(f"discovery aborted for {script}")
+        return
+    if allow_exec:
+        return
+    raise DiscoveryConfirmationRequiredError(
+        f"Confirmation required before executing {script} for discovery; "
+        "pass confirm=... or allow_exec=True"
+    )
+
+
 def discover_with_source(
     script_path: str | Path,
     *,
@@ -42,13 +64,17 @@ def discover_with_source(
     timeout: float = 10.0,
     confirm: Callable[[Path], bool] | None = None,
     confirm_help: Callable[[Path], bool] | None = None,
+    allow_exec: bool = False,
     config_dir: Path | None = None,
 ) -> tuple[Command, str] | None:
     """Discover a command schema using the first source that succeeds.
 
+    Fails closed by default: executing ``argparse`` capture or ``--help`` requires
+    either a ``confirm`` callback returning True or ``allow_exec=True``.
+
     Order:
     1. Adjacent TOML sidecar (``SCRIPT.formrun.toml``) or config-dir fallback
-    2. ``argparse`` subprocess capture (requires AST guard and optional confirmation)
+    2. ``argparse`` subprocess capture (requires AST guard and confirmation)
     3. Typed ``main()`` AST inspection (never executes the target script)
     4. ``--help`` parsing for any executable (requires confirmation and timeout)
     """
@@ -59,8 +85,7 @@ def discover_with_source(
         return sidecar, "sidecar"
 
     if imports_argparse(script):
-        if confirm is not None and not confirm(script):
-            raise DiscoveryAbortedError(f"discovery aborted for {script}")
+        _authorize_execution(script, confirm, allow_exec=allow_exec)
         captured = discover_argparse(script, python=python, timeout=timeout)
         if captured is not None:
             return captured, "argparse"
@@ -71,8 +96,7 @@ def discover_with_source(
 
     if can_execute(script, python=python):
         help_prompter = confirm_help if confirm_help is not None else confirm
-        if help_prompter is not None and not help_prompter(script):
-            raise DiscoveryAbortedError(f"discovery aborted for {script}")
+        _authorize_execution(script, help_prompter, allow_exec=allow_exec)
         guessed = discover_help(script, python=python, timeout=timeout)
         if guessed is not None:
             return guessed, "help"
@@ -85,13 +109,17 @@ def discover(
     *,
     python: str | Path | None = None,
     timeout: float = 10.0,
+    confirm: Callable[[Path], bool] | None = None,
+    allow_exec: bool = False,
     config_dir: Path | None = None,
 ) -> Command | None:
-    """Discover a command schema using the first source that succeeds."""
+    """Discover a command schema using the first source that succeeds (fail closed by default)."""
     result = discover_with_source(
         script_path,
         python=python,
         timeout=timeout,
+        confirm=confirm,
+        allow_exec=allow_exec,
         config_dir=config_dir,
     )
     return result[0] if result is not None else None
@@ -101,6 +129,7 @@ __all__ = [
     "CaptureError",
     "CaptureTimeoutError",
     "DiscoveryAbortedError",
+    "DiscoveryConfirmationRequiredError",
     "DiscoveryError",
     "HelpParseError",
     "HelpTimeoutError",

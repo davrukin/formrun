@@ -1,26 +1,21 @@
-"""Textual 8.x terminal form, file-drop widgets, browse modal, subcommands, and live preview."""
+"""Textual 8.x terminal form, subcommand selector, optional-const fields, and live preview."""
 
 from __future__ import annotations
 
-import re
-import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
 
 from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.screen import ModalScreen
 from textual.validation import Integer, Number
 from textual.widget import Widget
 from textual.widgets import (
     Button,
     Checkbox,
-    DirectoryTree,
     Footer,
     Header,
     Input,
@@ -28,20 +23,23 @@ from textual.widgets import (
     SelectionList,
     Static,
     TextArea,
-    Tree,
 )
 from textual.widgets.selection_list import Selection
 
-from formrun.argv import validate_values
+from formrun.argv import USE_CONST, validate_values
+from formrun.path_widgets import (
+    _UNSET,
+    PathBrowseModal,
+    PathField,
+    PathInput,
+    PathMultiInput,
+    decode_file_url,
+    describe_path_existence,
+    parse_dropped_paths,
+    safe_id,
+)
 from formrun.run import format_command_preview
 from formrun.schema import Command, Param
-
-
-class _UnsetType:
-    pass
-
-
-_UNSET = _UnsetType()
 
 
 @dataclass
@@ -50,42 +48,6 @@ class FormResult:
 
     values: dict[str, Any]
     subcommands: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
-
-
-def decode_file_url(token: str) -> str:
-    """Decode a ``file://`` URL into a filesystem path; leave other strings unchanged."""
-    parsed = urlparse(token)
-    if parsed.scheme == "file" and parsed.netloc in ("", "localhost"):
-        return unquote(parsed.path)
-    return token
-
-
-def parse_dropped_paths(text: str) -> list[str] | None:
-    """Parse pasted/dropped terminal path text using ``shlex.split`` and ``file://`` decoding.
-
-    Returns ``None`` if parsing fails (e.g. unmatched quotes) or yields no tokens.
-    """
-    try:
-        tokens = shlex.split(text)
-    except ValueError:
-        return None
-    if not tokens:
-        return None
-    return [decode_file_url(token) for token in tokens]
-
-
-def describe_path_existence(path_str: str) -> tuple[bool, str]:
-    """Return ``(exists, status_text)`` for a path string without blocking missing paths."""
-    path = Path(path_str).expanduser()
-    if path.is_dir():
-        return True, "Exists (directory)"
-    if path.exists():
-        return True, "Exists (file)"
-    return False, "Does not exist yet"
-
-
-def _safe_id(dest: str) -> str:
-    return re.sub(r"[^a-zA-Z0-9_-]", "-", dest)
 
 
 def _param_label(param: Param) -> str:
@@ -110,296 +72,52 @@ def _normalize_tristate_ui(value: Any) -> str:
     return "default"
 
 
-class PathInput(Input):
-    """Single-value path input that decodes terminal drag-and-drop pastes."""
-
-    def on_paste(self, event: events.Paste) -> None:
-        # Stop both default MRO handlers (Input._on_paste) and bubbling so text is inserted once.
-        event.prevent_default()
-        event.stop()
-        paths = parse_dropped_paths(event.text)
-        if paths is None:
-            raw = event.text.splitlines()[0] if event.text.splitlines() else event.text
-            selection = self.selection
-            if selection.is_empty:
-                self.insert_text_at_cursor(raw)
-            else:
-                self.replace(raw, *selection)
-            return
-        self.apply_dropped_paths(paths)
-
-    def apply_dropped_paths(self, paths: Sequence[str]) -> None:
-        if not paths:
-            return
-        self.value = paths[0]
-        self.cursor_position = len(self.value)
-
-
-class PathMultiInput(TextArea):
-    """Multi-value path field (one path per line) that appends dropped paths."""
-
-    def on_paste(self, event: events.Paste) -> None:
-        # Stop both default MRO handlers (TextArea._on_paste) and bubbling so text is inserted once.
-        event.prevent_default()
-        event.stop()
-        paths = parse_dropped_paths(event.text)
-        if paths is None:
-            self.insert(event.text)
-            return
-        self.apply_dropped_paths(paths)
-
-    def apply_dropped_paths(self, paths: Sequence[str]) -> None:
-        if not paths:
-            return
-        existing = [line for line in self.text.splitlines() if line != ""]
-        self.text = "\n".join([*existing, *paths])
-        self.move_cursor(self.document.end)
-
-
-class PathBrowseModal(ModalScreen[Path | None]):
-    """Modal directory browser for picking a file or directory."""
-
-    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+class OptionalConstField(Vertical):
+    """Wraps a ``nargs='?'`` option with a toggle to pass the bare flag (``const``)."""
 
     DEFAULT_CSS = """
-    PathBrowseModal {
-        align: center middle;
-    }
-
-    #browse-dialog {
-        width: 80%;
-        height: 80%;
-        background: $surface;
-        border: thick $primary;
-        padding: 1 2;
-    }
-
-    #browse-title {
-        text-style: bold;
-        margin-bottom: 1;
-    }
-
-    #browse-current {
-        color: $text-muted;
-        margin-bottom: 1;
-    }
-
-    #browse-tree {
-        height: 1fr;
-        border: solid $panel;
-        margin-bottom: 1;
-    }
-
-    #browse-actions {
-        height: auto;
-        align-horizontal: right;
-    }
-
-    #browse-actions Button {
-        margin-left: 1;
-    }
-    """
-
-    def __init__(self, start_dir: Path) -> None:
-        super().__init__()
-        self._start_dir = start_dir
-        self._selected_path: Path = start_dir
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="browse-dialog"):
-            yield Static("Browse Path", id="browse-title")
-            yield Static(str(self._start_dir), id="browse-current")
-            yield DirectoryTree(self._start_dir, id="browse-tree")
-            with Horizontal(id="browse-actions"):
-                yield Button("Cancel", id="browse-cancel")
-                yield Button("Select", id="browse-select", variant="primary")
-
-    @on(Tree.NodeHighlighted)
-    def _on_node_highlighted(self, event: Tree.NodeHighlighted[Any]) -> None:
-        path = getattr(event.node.data, "path", None)
-        if isinstance(path, Path):
-            self._selected_path = path
-            self.query_one("#browse-current", Static).update(str(path))
-
-    @on(DirectoryTree.FileSelected)
-    def _on_file_selected(self, event: DirectoryTree.FileSelected) -> None:
-        self.dismiss(event.path)
-
-    @on(DirectoryTree.DirectorySelected)
-    def _on_directory_selected(self, event: DirectoryTree.DirectorySelected) -> None:
-        self._selected_path = event.path
-        self.query_one("#browse-current", Static).update(str(event.path))
-
-    @on(Button.Pressed, "#browse-select")
-    def _on_select_pressed(self) -> None:
-        self.dismiss(self._selected_path)
-
-    @on(Button.Pressed, "#browse-cancel")
-    def _on_cancel_pressed(self) -> None:
-        self.dismiss(None)
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-
-class PathField(Vertical):
-    """Composite path field with drop-aware input, browse button, and existence status."""
-
-    DEFAULT_CSS = """
-    PathField {
+    OptionalConstField {
         height: auto;
     }
 
-    PathField > .path-row {
-        height: auto;
-        width: 1fr;
-    }
-
-    PathField PathInput {
-        width: 1fr;
-    }
-
-    PathField PathMultiInput {
-        width: 1fr;
-        height: 5;
-    }
-
-    PathField .path-browse-btn {
-        min-width: 10;
-        margin-left: 1;
-    }
-
-    PathField .path-status {
-        height: auto;
-        color: $text-muted;
-        padding-left: 1;
-    }
-
-    PathField .path-status.-exists {
-        color: $success;
-    }
-
-    PathField .path-status.-missing {
-        color: $warning;
+    OptionalConstField > .const-toggle {
+        margin-bottom: 0;
     }
     """
 
     def __init__(
         self,
         param: Param,
+        inner: Widget,
         *,
-        id: str | None = None,
         id_prefix: str = "",
-        initial_value: Any = _UNSET,
+        use_const: bool = False,
     ) -> None:
-        super().__init__(id=id, classes="path-field")
+        safe = safe_id(param.dest)
+        super().__init__(id=f"{id_prefix}opt-const-{safe}", classes="optional-const-field")
         self.param = param
+        self.inner = inner
         self._id_prefix = id_prefix
-        self._initial_value = initial_value
+        self._initial_use_const = use_const
 
     def compose(self) -> ComposeResult:
-        safe = _safe_id(self.param.dest)
-        source = self.param.default if self._initial_value is _UNSET else self._initial_value
-        with Horizontal(classes="path-row"):
-            if self.param.is_multi:
-                initial = (
-                    "\n".join(str(x) for x in source)
-                    if isinstance(source, (list, tuple))
-                    else ""
-                )
-                yield PathMultiInput(
-                    text=initial,
-                    id=f"{self._id_prefix}field-{safe}",
-                    classes="param-control",
-                    placeholder="One path per line (drop or browse)",
-                )
-            else:
-                initial = "" if source is None else str(source)
-                yield PathInput(
-                    value=initial,
-                    id=f"{self._id_prefix}field-{safe}",
-                    classes="param-control",
-                    placeholder="Path (drop or browse)",
-                )
-            yield Button("Browse", id=f"{self._id_prefix}browse-{safe}", classes="path-browse-btn")
-        yield Static("", classes="path-status")
-
-    def on_mount(self) -> None:
-        self.refresh_status()
+        safe = safe_id(self.param.dest)
+        yield Checkbox(
+            f"Use bare flag (const={self.param.const!r})",
+            value=self._initial_use_const,
+            id=f"{self._id_prefix}const-{safe}",
+            classes="const-toggle",
+        )
+        self.inner.disabled = self._initial_use_const
+        yield self.inner
 
     @property
-    def control(self) -> PathInput | PathMultiInput:
-        if self.param.is_multi:
-            return self.query_one(PathMultiInput)
-        return self.query_one(PathInput)
+    def use_const(self) -> bool:
+        return self.query_one(".const-toggle", Checkbox).value
 
-    def get_value(self) -> str | list[str]:
-        if self.param.is_multi:
-            return [line for line in self.control.text.splitlines() if line != ""]
-        return self.control.value
-
-    def apply_dropped_paths(self, paths: Sequence[str]) -> None:
-        self.control.apply_dropped_paths(paths)
-        self.refresh_status()
-
-    def refresh_status(self) -> None:
-        status_widget = self.query_one(".path-status", Static)
-        status_widget.remove_class("-exists", "-missing")
-
-        if self.param.is_multi:
-            lines = [line for line in self.control.text.splitlines() if line != ""]
-            if not lines:
-                status_widget.update("")
-                return
-            rendered: list[str] = []
-            all_exist = True
-            for line in lines:
-                exists, desc = describe_path_existence(line)
-                if not exists:
-                    all_exist = False
-                marker = "✓" if exists else "○"
-                short = "dir" if "directory" in desc else ("file" if exists else "missing")
-                rendered.append(f"{marker} {line} ({short})")
-            status_widget.update("\n".join(rendered))
-            status_widget.add_class("-exists" if all_exist else "-missing")
-            return
-
-        value = self.control.value
-        if not value:
-            status_widget.update("")
-            return
-        exists, desc = describe_path_existence(value)
-        status_widget.update(f"{'✓' if exists else '○'} {desc}")
-        status_widget.add_class("-exists" if exists else "-missing")
-
-    def _start_directory(self) -> Path:
-        raw = self.get_value()
-        candidate_str = raw[-1] if isinstance(raw, list) and raw else (raw if isinstance(raw, str) else "")
-        if candidate_str:
-            candidate = Path(candidate_str).expanduser()
-            if candidate.is_dir():
-                return candidate
-            if candidate.parent.is_dir():
-                return candidate.parent
-        return Path.cwd()
-
-    @on(Input.Changed)
-    def _on_path_input_changed(self, _event: Input.Changed) -> None:
-        self.refresh_status()
-
-    @on(TextArea.Changed)
-    def _on_path_area_changed(self, _event: TextArea.Changed) -> None:
-        self.refresh_status()
-
-    @on(Button.Pressed, ".path-browse-btn")
-    def _on_browse_pressed(self, event: Button.Pressed) -> None:
-        event.stop()
-
-        def _handle_result(chosen: Path | None) -> None:
-            if chosen is not None:
-                self.apply_dropped_paths([str(chosen)])
-
-        self.app.push_screen(PathBrowseModal(self._start_directory()), callback=_handle_result)
+    @on(Checkbox.Changed, ".const-toggle")
+    def _on_const_toggled(self, event: Checkbox.Changed) -> None:
+        self.inner.disabled = event.value
 
 
 class FormApp(App[FormResult | None]):
@@ -562,14 +280,14 @@ class FormApp(App[FormResult | None]):
                 return cand
         return parent_cmd.subcommands[0].name
 
-    def _make_widget(
+    def _make_base_widget(
         self,
         param: Param,
         *,
         id_prefix: str = "",
         initial_override: Any = _UNSET,
     ) -> Widget:
-        safe = _safe_id(param.dest)
+        safe = safe_id(param.dest)
         wid = f"{id_prefix}field-{safe}"
 
         # Never pre-populate secrets from history or overrides.
@@ -701,6 +419,29 @@ class FormApp(App[FormResult | None]):
             placeholder="Enter value...",
         )
 
+    def _make_widget(
+        self,
+        param: Param,
+        *,
+        id_prefix: str = "",
+        initial_override: Any = _UNSET,
+    ) -> Widget:
+        if (
+            not param.is_positional
+            and param.nargs == "?"
+            and param.const is not None
+            and param.kind not in ("flag", "tristate")
+        ):
+            use_const = initial_override == USE_CONST
+            inner_override = _UNSET if use_const else initial_override
+            inner = self._make_base_widget(
+                param,
+                id_prefix=id_prefix,
+                initial_override=inner_override,
+            )
+            return OptionalConstField(param, inner, id_prefix=id_prefix, use_const=use_const)
+        return self._make_base_widget(param, id_prefix=id_prefix, initial_override=initial_override)
+
     def _build_group_nodes(
         self,
         command: Command,
@@ -735,7 +476,7 @@ class FormApp(App[FormResult | None]):
     ) -> Widget:
         select = Select(
             [(sub.name, sub.name) for sub in parent_cmd.subcommands],
-            allow_blank=True,
+            allow_blank=not parent_cmd.subcommand_required,
             prompt="(no subcommand)",
             value=selected_name if selected_name is not None else Select.NULL,
             id=f"subcommand-select-{depth}",
@@ -755,13 +496,12 @@ class FormApp(App[FormResult | None]):
                     "⚠ Parameters guessed from --help — review values or edit the saved .formrun.toml sidecar.",
                     id="guess-banner",
                 )
-            for group_node in self._build_group_nodes(
+            yield from self._build_group_nodes(
                 self.command,
                 self._root_widgets,
                 id_prefix="",
                 initial_values=self._initial_values,
-            ):
-                yield group_node
+            )
             if self.command.subcommands:
                 initial_sub = self._initial_subcommand_name(0, self.command)
                 yield self._build_subcommand_selector_group(0, self.command, initial_sub)
@@ -778,19 +518,20 @@ class FormApp(App[FormResult | None]):
     def _refresh_path_fields(self) -> None:
         fields: list[PathField] = []
         for _param, widget in self._root_widgets.values():
-            if isinstance(widget, PathField):
-                fields.append(widget)
+            inner = widget.inner if isinstance(widget, OptionalConstField) else widget
+            if isinstance(inner, PathField):
+                fields.append(inner)
         for widget_map in self._subcommand_widgets:
             for _param, widget in widget_map.values():
-                if isinstance(widget, PathField):
-                    fields.append(widget)
+                inner = widget.inner if isinstance(widget, OptionalConstField) else widget
+                if isinstance(inner, PathField):
+                    fields.append(inner)
         self._path_fields = fields
 
     def _snapshot_subcommands_from(self, depth: int) -> None:
         for idx in range(depth, len(self._subcommand_chain)):
             path_key = tuple(cmd.name for cmd in self._subcommand_chain[: idx + 1])
             level_vals, _ = self._collect_level_values(self._subcommand_widgets[idx])
-            # Never store secrets in in-memory draft snapshots either.
             clean_vals = {
                 dest: val
                 for dest, val in level_vals.items()
@@ -904,7 +645,15 @@ class FormApp(App[FormResult | None]):
         values: dict[str, Any] = {}
         errors: list[str] = []
 
-        for dest, (param, widget) in widget_map.items():
+        for dest, (param, raw_widget) in widget_map.items():
+            if isinstance(raw_widget, OptionalConstField):
+                if raw_widget.use_const:
+                    values[dest] = USE_CONST
+                    continue
+                widget = raw_widget.inner
+            else:
+                widget = raw_widget
+
             if param.kind == "flag":
                 assert isinstance(widget, Checkbox)
                 values[dest] = widget.value
@@ -997,7 +746,9 @@ class FormApp(App[FormResult | None]):
     def collect_values(self) -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]], list[str]]:
         root_values, errors = self._collect_level_values(self._root_widgets)
         subcommands: list[tuple[str, dict[str, Any]]] = []
-        for sub_cmd, widget_map in zip(self._subcommand_chain, self._subcommand_widgets):
+        for sub_cmd, widget_map in zip(
+            self._subcommand_chain, self._subcommand_widgets, strict=True
+        ):
             sub_vals, sub_errs = self._collect_level_values(widget_map)
             subcommands.append((sub_cmd.name, sub_vals))
             for err in sub_errs:
@@ -1129,3 +880,18 @@ def launch_form(
         initial_subcommands=initial_subcommands,
     )
     return app.run()
+
+
+__all__ = [
+    "FormApp",
+    "FormResult",
+    "OptionalConstField",
+    "PathBrowseModal",
+    "PathField",
+    "PathInput",
+    "PathMultiInput",
+    "decode_file_url",
+    "describe_path_existence",
+    "launch_form",
+    "parse_dropped_paths",
+]

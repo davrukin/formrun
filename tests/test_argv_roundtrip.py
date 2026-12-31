@@ -397,3 +397,60 @@ def test_build_argv_mask_secrets() -> None:
     with pytest.raises(ArgvError, match="api_key"):
         build_argv(cmd, {}, mask_secrets=True)
 
+
+def test_optional_const_flag_roundtrip(tmp_path: Path) -> None:
+    from formrun.argv import USE_CONST
+
+    script = tmp_path / "const_opt.py"
+    script.write_text(
+        "import argparse, json\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--color', nargs='?', const='always', default='auto', choices=['auto', 'always', 'never'])\n"
+        "print(json.dumps(vars(p.parse_args())))\n",
+        encoding="utf-8",
+    )
+    cmd = discover_argparse(script)
+    assert cmd is not None
+
+    bare_argv = build_argv(cmd, {"color": USE_CONST})
+    assert bare_argv == ["--color"]
+    proc1 = subprocess.run([sys.executable, str(script), *bare_argv], capture_output=True, text=True, check=True)
+    assert json.loads(proc1.stdout) == {"color": "always"}
+
+    val_argv = build_argv(cmd, {"color": "never"})
+    assert val_argv == ["--color=never"]
+    proc2 = subprocess.run([sys.executable, str(script), *val_argv], capture_output=True, text=True, check=True)
+    assert json.loads(proc2.stdout) == {"color": "never"}
+
+
+def test_validate_choices_numeric_required_subcommand_and_required_exclusive() -> None:
+    cmd = Command(
+        name="strict",
+        params=[
+            Param(dest="fmt", flags=["--fmt"], kind="choice", choices=["json", "yaml"]),
+            Param(dest="n", flags=["--n"], kind="int"),
+            Param(dest="rate", flags=["--rate"], kind="float"),
+            Param(dest="a", flags=["--a"], kind="flag"),
+            Param(dest="b", flags=["--b"], kind="flag"),
+        ],
+        subcommands=[Command(name="run", params=[])],
+        subcommand_required=True,
+        exclusive=[["a", "b"]],
+        required_exclusive=[["a", "b"]],
+    )
+    errs = validate_values(cmd, {"fmt": "xml", "n": "abc", "rate": "nan"})
+    assert any("Invalid choice 'xml'" in e for e in errs)
+    assert any("Invalid integer value 'abc'" in e for e in errs)
+    assert any("Invalid number value 'nan'" in e for e in errs)
+    assert any("One of the mutually exclusive parameters is required" in e for e in errs)
+    assert any("Missing required subcommand" in e for e in errs)
+
+    # Float rejected for int param (even if valid float string) and bool rejected
+    int_errs = validate_values(cmd, {"n": "3.14", "a": True}, subcommands=[("run", {})])
+    assert any("Invalid integer value '3.14'" in e for e in int_errs)
+    bool_errs = validate_values(cmd, {"n": True, "a": True}, subcommands=[("run", {})])
+    assert any("Invalid integer value True" in e for e in bool_errs)
+
+    assert validate_values(cmd, {"fmt": "json", "n": "5", "rate": 1.25, "a": True}, subcommands=[("run", {})]) == []
+
+

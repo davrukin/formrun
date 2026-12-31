@@ -78,7 +78,8 @@ def save_history(
     """Save non-secret values for ``script_path`` atomically with mode ``0o600``."""
     clean_values, clean_subs = strip_secrets(command, values, subcommands)
     target = history_path_for(script_path, state_dir=state_dir)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(target.parent, 0o700)
 
     payload = {
         "values": clean_values,
