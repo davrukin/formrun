@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "formrun"
+version = "0.1.0"
+description = "Discover a script's parameters, show a terminal form, and run it."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "textual>=8.0",
+    "tomli-w>=1.0",
+]
+
+[project.scripts]
+formrun = "formrun.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/formrun"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
